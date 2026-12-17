@@ -1,5 +1,9 @@
 # mission_dispatcher
 
+**[新版断点恢复实验与使用限制](RECOVERY.md)** · [恢复检查代码](mission_dispatcher/recovery.py) · [自动测试](https://github.com/folklorep/ros2-mission-dispatcher/actions/workflows/recovery.yml)
+
+运行 `python recovery_lab.py` 比较步数相同但坐标不同的两个计划。旧版录像保留在下方，导航中断后的新确认步骤见上方说明。
+
 **在 ROS2 + Nav2 上做任务级调度与失败恢复**：把一份 YAML 任务计划拆成导航/等待步骤，逐步调用 Nav2 `NavigateToPose`，按失败类型决定退避重试还是终止；每一步的进度落 SQLite，进程被杀后重启可以按断点续跑。
 
 这个仓库是一个求职作品集项目，目标不是做一个“能跑就行”的 demo，而是把**任务调度层的状态机、失败分类、幂等/续跑语义**讲清楚：
@@ -297,7 +301,8 @@ ros2 run mission_dispatcher mission_dispatcher --ros-args \
 | `max_attempts` | 3 | 单步最多执行次数（含第一次） |
 | `retry_backoff_sec` | 1.0 | 指数退避基数：1s、2s、4s…（上限 30s） |
 | `goal_timeout_sec` | 90.0 | 单个导航步骤的总 deadline（含等 server/等接受/等结果） |
-| `auto_resume` | true | 启动时是否自动找未完成 mission 续跑 |
+| `auto_resume` | true | 查找未完成任务，校验计划和断点后再续跑 |
+| `confirm_stopped` | 空 | 仅限仿真，核实旧目标停止后按恢复提示设置 |
 
 ### 终端 3：看状态 / 取消任务
 
@@ -603,7 +608,7 @@ mission 1 结束: DONE
 - **只有仿真，没有真实机器人**：所有结论来自 Gazebo + TurtleBot3；真实底盘的定位漂移、通信延迟、急停策略都没覆盖。
 - **续跑是“整步重做”**：不恢复步骤内部进度。例如“等待 20 秒”在第 10 秒被杀，重启会重新等 20 秒；导航到一半被杀，会重新发同一个目标（Nav2 自己重新规划）。
 - **续跑时世界状态可能已变**：地图、障碍物、机器人位置都可能和崩溃前不同；当前实现不校验这些，直接重发步骤目标。这是“至少执行一次”语义，不是“恰好一次”。
-- **计划不落库**：数据库只存进度，YAML 是计划的唯一来源。续跑必须提供同一份 `mission_file`；如果 YAML 步数变了，会把旧 mission 标 `FAILED` 并新建；如果步数没变但坐标/标签改了，当前**不会检测**，会按新计划继续（语义漂移风险，明确留作后续改进）。同理，换一份**步数相同**的 YAML 会被当成同一任务续跑；做实验时请用独立 db，生产版应该存计划哈希或 mission 名称。
+- **计划摘要与恢复**　SQLite 记录计划摘要和步骤状态事件，计划不符、进度异常或旧导航尚未确认停止时阻断续跑。详情见 [RECOVERY.md](RECOVERY.md)。
 - **超时取消是异步的**：`cancel_goal_async()` 返回成功只代表 Nav2 接受了取消请求，不代表底盘已经停稳；本实现只保证“取消请求先发出，再判定 TIMED_OUT”。极端情况下旧 goal 的残余运动可能还存在。
 - **`kill -9` 不会清理 Nav2 goal**：调度进程死了，Nav2 里正在执行的 goal 可能还在跑；重启后续跑的新 goal 可能与它竞争。
 - **goal 接受阶段超时没有 handle**：如果 `send_goal_async` 的响应超时，我们还没拿到 `goal_handle`，无法 cancel；为避免重复 goal，本实现按 `REJECTED` 不重试并报错，需要人工检查 Nav2/DDS。

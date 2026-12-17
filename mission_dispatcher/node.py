@@ -41,6 +41,7 @@ from mission_dispatcher.models import (
     StepOutcome,
     StepType,
 )
+from mission_dispatcher.recovery import checked_resume
 from mission_dispatcher.store import (
     STEP_CANCELED,
     STEP_FAILED,
@@ -163,6 +164,8 @@ class MissionDispatcher(Node):
         self.declare_parameter("retry_backoff_sec", 1.0)
         self.declare_parameter("goal_timeout_sec", 90.0)
         self.declare_parameter("auto_resume", True)
+        self.declare_parameter("confirm_stopped", "")
+        self._confirm_stopped = self.get_parameter("confirm_stopped").value
 
         mission_file = str(self.get_parameter("mission_file").value or "")
         # 把相对路径转成绝对路径并打日志：WSL 下经常搞不清当前 cwd，
@@ -316,7 +319,7 @@ class MissionDispatcher(Node):
         resume = self._select_resume(steps)
         if resume is None:
             mission_id = self._store.create_mission(
-                steps, label=self._mission_label
+                steps, label=self._mission_label, frame_id=self._frame_id
             )
             start_index = 0
             self.get_logger().info(
@@ -357,35 +360,12 @@ class MissionDispatcher(Node):
         return steps
 
     def _select_resume(self, steps: list[Step]) -> Optional[tuple[int, int]]:
-        """决定是否续跑。
-
-        数据库只存进度不存计划，所以续跑必须拿同一份 YAML 按 step_index 对齐。
-        如果 YAML 的步骤数变了，说明计划已经变化，继续套用旧进度可能让机器人
-        执行错误的任务，因此把旧 mission 标记为 FAILED 并新建一个。
-        """
+        """Gate recovery before creating a mission or sending a goal."""
         if not self._auto_resume:
+            if self._confirm_stopped:
+                raise ValueError("confirm_stopped 只能与 auto_resume 一起使用")
             return None
-
-        resumable = self._store.find_resumable()
-        if resumable is None:
-            return None
-
-        mission_id, next_index = resumable
-        stored_steps = self._store.load_steps(mission_id)
-        if len(stored_steps) != len(steps):
-            self.get_logger().error(
-                f"mission {mission_id} 在数据库里有 {len(stored_steps)} 步，"
-                f"但 YAML 有 {len(steps)} 步。计划已变化，放弃续跑；"
-                "旧 mission 标记为 FAILED，将新建 mission。"
-            )
-            self._store.set_mission_state(mission_id, MissionState.FAILED)
-            return None
-
-        self.get_logger().warning(
-            f"发现未完成 mission {mission_id}，已完成 {next_index} 步；"
-            "将按「整步重做」策略从下一步的边界继续"
-        )
-        return mission_id, next_index
+        return checked_resume(self._store, steps, self._frame_id, self._confirm_stopped)
 
     def _execute_mission(
         self, mission_id: int, steps: list[Step], start_index: int

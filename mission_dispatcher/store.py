@@ -15,6 +15,9 @@
 from __future__ import annotations
 
 import os
+import json
+import hashlib
+from dataclasses import asdict
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -33,6 +36,12 @@ STEP_CANCELED = "CANCELED"
 _STEP_STATES = frozenset(
     {STEP_PENDING, STEP_RUNNING, STEP_SUCCEEDED, STEP_FAILED, STEP_CANCELED}
 )
+
+def plan_digest(steps: Iterable[Step], frame_id: str) -> str:
+    payload = {"frame_id": frame_id, "steps": [asdict(step) for step in steps]}
+    encoded = json.dumps(payload, sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
 
 _SCHEMA_STATEMENTS = (
     """
@@ -57,6 +66,21 @@ _SCHEMA_STATEMENTS = (
         FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
     )
     """,
+    """CREATE TABLE IF NOT EXISTS plan_digests (
+        mission_id INTEGER PRIMARY KEY REFERENCES missions(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS step_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        mission_id INTEGER NOT NULL,
+        step_index INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        error_code TEXT,
+        at TEXT NOT NULL,
+        FOREIGN KEY (mission_id, step_index) REFERENCES steps(mission_id, step_index)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_events ON step_events(mission_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_missions_state ON missions(state)",
 )
 
@@ -108,7 +132,7 @@ class MissionStore:
             for statement in _SCHEMA_STATEMENTS:
                 self._conn.execute(statement)
 
-    def create_mission(self, steps: Iterable[Step], label: str = "") -> int:
+    def create_mission(self, steps: Iterable[Step], label: str = "", frame_id: str = "map") -> int:
         """新建 mission 及其全部 step（初始 PENDING），返回 mission_id。
 
         steps 的 index 必须是从 0 开始连续递增的；find_resumable 依赖这个约定
@@ -134,6 +158,10 @@ class MissionStore:
                 (str(label), MissionState.PENDING.value, now, now),
             )
             mission_id = int(cursor.lastrowid)
+            self._conn.execute(
+                "INSERT INTO plan_digests VALUES (?, ?)",
+                (mission_id, plan_digest(step_list, frame_id)),
+            )
             self._conn.executemany(
                 """
                 INSERT INTO steps (mission_id, step_index, state, attempts, error_code)
@@ -142,6 +170,21 @@ class MissionStore:
                 [(mission_id, step.index, STEP_PENDING) for step in step_list],
             )
         return mission_id
+
+    def matches_plan(self, mission_id: int, steps: list[Step], frame_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT digest FROM plan_digests WHERE mission_id=?", (mission_id,)
+            ).fetchone()
+        return row is not None and row[0] == plan_digest(steps, frame_id)
+
+    def last_event_id(self, mission_id: int) -> int:
+        """A new attempt invalidates an earlier acknowledgement."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COALESCE(MAX(id),0) FROM step_events WHERE mission_id=?",
+                (mission_id,),
+            ).fetchone()[0]
 
     def update_step(
         self,
@@ -192,6 +235,13 @@ class MissionStore:
                 raise ValueError(
                     f"step 不存在: mission_id={mission_id}, step_index={step_index}"
                 )
+
+            # 事件和步骤快照同一事务提交，后续重试不会抹去首次失败。
+            self._conn.execute(
+                "INSERT INTO step_events(mission_id,step_index,state,attempt,error_code,at) "
+                "VALUES (?,?,?,?,?,?)",
+                (mission_id, step_index, state, attempts, error_code, now),
+            )
 
     def set_mission_state(self, mission_id: int, state: MissionState | str) -> None:
         """更新 mission 整体状态，同时刷新 updated_at（find_resumable 用它排序）。"""
