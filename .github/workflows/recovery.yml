@@ -13,7 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install pytest
+      - run: python -m pip install pytest -r requirements-vision.txt
       - run: python -m compileall -q mission_dispatcher
       - run: python -m pytest test -q
       - run: python recovery_lab.py
+      - run: python vision_lab.py --benchmark

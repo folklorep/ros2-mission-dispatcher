@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>物品换位后，机器人该去哪？</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172b40;font:15px/1.7 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1050px;margin:auto;padding:30px 24px}
+header,.flex{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding-bottom:15px;border-bottom:1px solid #d0d8df}
+a,small{color:#12665f}a{text-underline-offset:4px}h1{font-size:clamp(23px,4vw,36px);letter-spacing:-1px;margin:24px 0 0}p{margin:5px 0 15px;color:#526577}button{font:inherit;cursor:pointer;border:1px solid #cfd9e4;color:#30455d;border-radius:7px;padding:6px 13px;background:white}
+button:hover{border-color:#187572}button[aria-pressed=true]{background:#103956;color:white;border-color:#103956}nav{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}
+section{background:white;border:1px solid #dfe5ed;border-radius:14px;display:grid;grid-template-columns:1fr 1fr;overflow:hidden}article{padding:25px}article:first-child{background:#172f45;color:white}article:first-child small{color:#b1cbdb}img{display:block;width:100%;margin:16px 0;border-radius:6px}strong{font-size:22px;display:block;margin-top:9px;color:#077367}strong.warn{color:#a04a14}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.7 monospace}#frames button{padding:3px 10px;font-size:14px}#frames button[aria-pressed=true]{background:#97eee3;color:#113549}
+aside{padding:14px;background:#f2f6f9;border-radius:8px}summary{cursor:pointer}details{margin:18px 0}footer{font-size:13px;color:#526577;padding:18px 0}svg{display:block;width:100%} @media(max-width:700px){section{display:block}main{padding:18px 13px}article{padding:16px}}
+</style>
+<main><header><b>杨逸晨　/　ROS 2 机器人任务调度</b><a href="https://github.com/folklorep/ros2-mission-dispatcher/blob/main/VISION.md">代码与复现步骤 ↗</a></header>
+<h1>物品换位后，机器人该去哪？</h1><p>同一条指令「去找工具箱，等2秒，返回出生点」。切换场景，看哪些观测足以生成任务。</p>
+<nav id="cases"></nav>
+<section><article><div class="flex"><b>模拟俯视相机</b><small>ArUco　·　工具箱 #17</small></div>
+<img id="photo" alt="用于标记识别的合成相机帧"><div class="flex"><small>选择观测帧</small><div id="frames"></div></div></article>
+<article aria-live="polite"><small>调度前检查　/　离线回放</small><strong id="verdict"></strong><p id="why"></p>
+<svg viewBox="0 0 400 116" role="img" aria-label="预设停靠点示意"><path d="M68 68H332" stroke="#bac7d4" stroke-width="2" stroke-dasharray="5 5"/><g text-anchor="middle" fill="#496274" font-size="14"><circle id="home" cx="68" cy="68" r="10"/><circle id="A" cx="332" cy="68" r="10"/><text x="68" y="103">出生点</text><text x="332" y="103">A 点</text><text id="tag" x="200" y="29"></text></g></svg>
+<aside id="values"></aside><details><summary>查看任务文件与判定依据</summary><pre id="plan"></pre></details></article></section>
+<footer>8 种场景，每种测试 8 组三帧序列，共 192 张合成图。此页逐帧展示每种场景的第 4 组样本。停靠点为仿真预设坐标，未发送 Nav2 目标。</footer></main>
+<script>
+const rows=__ROWS__;
+const titles=['原始位置','两箱换位','目标缺失','标记重号','目标移动','区域外','校准偏移','锚点遮挡'];
+const notes=['工具箱在右侧，连续三帧位于 A 点的识别范围。机器人停在箱子旁的预设位置。','箱子交换了位置，工具箱的标记跟着移动。目标随之切换到左侧，指令内容没有变化。','没有找到工具箱的 17 号标记。即使有另一只箱子，也不能代替它。','左右两个标记都是 17 号，无法唯一确定工具箱。','第二帧中的工具箱发生移动。三帧位置差超过 5 厘米，等待目标稳定。','虽然找到了工具箱，但它离两个已知放置区都太远，不能直接把测量坐标发给机器人。','独立检查点的投影误差超过 4 厘米，本次地图转换不可信。','第二帧缺少左上方基准标记，无法完成三帧位置核对。'];
+const el=id=>document.getElementById(id);
+function buttons(id,items,action){items.forEach((s,i)=>{let b=document.createElement('button');b.textContent=s;b.onclick=()=>action(i);el(id).append(b)})}
+function mark(id,i){[...el(id).children].forEach((b,j)=>b.setAttribute('aria-pressed',String(i===j)))}
+let current=0;
+function showFrame(j){mark('frames',j);el('photo').src='data:image/jpeg;base64,'+rows[current].images[j]}
+function render(i){current=i;mark('cases',i);showFrame(1);let {result:r,outcome:o}=rows[i];
+el('verdict').className=r?'':'warn';el('verdict').textContent=r?'可生成计划 · '+(o==='A'?'A 点':'出生点'):'暂停 · 不生成任务';el('why').textContent=notes[i];
+for(let k of ['A','home'])el(k).setAttribute('fill',k===o?'#07988a':'#bccbd9');
+el('tag').setAttribute('x',r?(o==='A'?332:68):200);el('tag').textContent=r?'工具箱 #17':'没有可用目标';
+el('values').textContent=r?'三帧定位 (m)　'+r.observations.map(p=>'('+p.map(n=>n.toFixed(3)).join(', ')+')').join('  '):'停止原因　'+o;
+el('plan').textContent=JSON.stringify(r?r.mission:{reason:o,mission:null},null,2)}
+buttons('cases',titles,render);buttons('frames',['01','02','03'],showFrame);render(0);
+</script></html>

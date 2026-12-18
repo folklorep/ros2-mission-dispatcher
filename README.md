@@ -1,5 +1,9 @@
 # mission_dispatcher
 
+**[视觉找物实验](VISION.md) · [下载交互回放](https://raw.githubusercontent.com/folklorep/ros2-mission-dispatcher/main/vision.html) · [中文指令与视觉定位](mission_dispatcher/vision.py)**
+
+在合成俯视场景里调换两个带标记的箱子，用同一条中文指令选择不同的停靠点。三帧检测不稳定时不生成任务。
+
 **[新版断点恢复实验与使用限制](RECOVERY.md)** · [恢复检查代码](mission_dispatcher/recovery.py) · [自动测试](https://github.com/folklorep/ros2-mission-dispatcher/actions/workflows/recovery.yml)
 
 运行 `python recovery_lab.py` 比较步数相同但坐标不同的两个计划。旧版录像保留在下方，导航中断后的新确认步骤见上方说明。
