@@ -50,3 +50,33 @@ def test_frames():
         plan(COMMAND,scene("normal")[:2])
     with pytest.raises(Hold,match="bad_frame"):
         plan(COMMAND,[None]*3)
+
+
+@pytest.mark.parametrize("seconds", [1, 30])
+def test_wait_boundaries(seconds):
+    result = plan(f"找工具箱，等{seconds}秒", scene("normal"))
+    assert [s["type"] for s in result["mission"]["steps"]] == ["NAVIGATE", "WAIT"]
+    assert result["mission"]["steps"][1]["seconds"] == seconds
+
+
+def test_degenerate_geometry():
+    import numpy as np
+    from mission_dispatcher.vision import center
+    with pytest.raises(Hold, match="bad_geometry"):
+        center(np.zeros((4, 2)))
+
+
+@pytest.mark.parametrize("size, expected", [(12, "marker_too_small"), (40, "bad_geometry")])
+def test_reject_bad_anchor_layout(monkeypatch, size, expected):
+    import numpy as np
+    from mission_dispatcher import vision
+    from unittest.mock import Mock
+    detector = Mock()
+    # Reference markers in counter-clockwise order imply a mirrored map.
+    offsets = [(60,60), (60,450), (680,450), (680,60), (350,180), (500,245)]
+    box = np.float32([[0,0],[size,0],[size,size],[0,size]])
+    corners = [box+np.float32(pt) for pt in offsets]
+    detector.detectMarkers.return_value = (corners, np.array([0,1,2,3,4,17]), [])
+    monkeypatch.setattr(vision.cv2.aruco, "ArucoDetector", lambda _: detector)
+    with pytest.raises(Hold, match=expected):
+        vision.observe(np.zeros((600,800), dtype=np.uint8),17)

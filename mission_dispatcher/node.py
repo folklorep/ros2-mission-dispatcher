@@ -22,6 +22,7 @@ import time
 from typing import Optional
 
 import rclpy
+import yaml
 from mission_dispatcher.plan_io import load_mission_plan
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped
@@ -296,8 +297,8 @@ class MissionDispatcher(Node):
 
         try:
             name, frame_id, steps = load_mission_plan(self._mission_file)
-        except (OSError, ValueError, yaml.YAMLError):
-            self.get_logger().exception(f"读取 mission 文件失败: {self._mission_file}")
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            self.get_logger().error(f"读取 mission 文件失败: {self._mission_file} ({exc})")
             return None
 
         self._mission_label = name
