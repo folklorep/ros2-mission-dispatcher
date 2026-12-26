@@ -18,3 +18,23 @@ jobs:
       - run: python -m pytest test -q
       - run: python recovery_lab.py
       - run: python vision_lab.py --benchmark
+  jazzy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    container: ros:jazzy-ros-base
+    env:
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      ROS_DOMAIN_ID: "78"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install ROS action interfaces
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ros-jazzy-nav2-msgs python3-yaml
+      - name: Exercise ROS cancellation and retry over DDS
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          PYTHONPATH="$PWD:$PYTHONPATH" timeout 120s python3 -u test/ros_jazzy_lab.py
