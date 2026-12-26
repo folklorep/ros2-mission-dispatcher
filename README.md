@@ -1,5 +1,9 @@
 # mission_dispatcher
 
+**[导航故障实验与复现指南](FAULT_LAB.md)** · [Jazzy 通信测试](test/ros_jazzy_lab.py) · [Gazebo 返程取消](test/gazebo_cancel_lab.py)
+
+取消回执已到但旧目标终态未知时，机器人应该再试一次吗？通过可控的导航服务和 Gazebo 仿真，检查目标数、最终状态和数据库记录。
+
 **[视觉找物实验](VISION.md) · [下载交互回放](https://raw.githubusercontent.com/folklorep/ros2-mission-dispatcher/main/vision.html) · [中文指令与视觉定位](mission_dispatcher/vision.py)**
 
 在合成俯视场景里调换两个带标记的箱子，用同一条中文指令选择不同的停靠点。三帧检测不稳定时不生成任务。

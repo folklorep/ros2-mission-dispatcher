@@ -10,6 +10,8 @@ import time
 import rclpy
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from geometry_msgs.msg import PoseWithCovarianceStamped
+from lifecycle_msgs.srv import GetState
+from lifecycle_msgs.msg import State
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
@@ -71,6 +73,20 @@ def run(folder):
             until = time.monotonic() + 1
             wait_for(lambda until=until: time.monotonic() >= until, 4, "initializing")
         assert obj.get_clock().now().nanoseconds > 0
+        # Action discovery can precede activation. A goal sent in that window is rejected.
+        for name in ("amcl", "planner_server", "controller_server", "bt_navigator"):
+            state = obj.create_client(GetState, f"/{name}/get_state")
+            wait_for(state.service_is_ready, 12, name + " lifecycle unavailable")
+            while True:
+                query = state.call_async(GetState.Request())
+                wait_for(query.done, 5, name + " state query")
+                if query.result().current_state.id == State.PRIMARY_STATE_ACTIVE:
+                    break
+                if time.monotonic() - start > 140:
+                    raise TimeoutError(name + " not active")
+                executor.spin_once(timeout_sec=0.25)
+                time.sleep(0.2)
+        wait_for(lambda: len(scans) >= 15, 15, "sensor warmup")
         obj.start_mission_thread()
         wait_for(lambda: (len(goals) == 2 and GoalStatus.STATUS_EXECUTING in goals.values())
                  or (statuses and statuses[-1]["state"] == "FAILED"), 115, "return leg")
