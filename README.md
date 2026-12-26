@@ -14,7 +14,7 @@
 
 - 核心逻辑（`models.py` / `store.py`）是纯 Python，不 import rclpy，**没有 ROS2 也能 pytest**；
 - ROS2 只是薄适配层（`node.py`）：发 goal、等 result、翻译状态、发状态话题、提供取消服务；
-- 超时先 `cancel_goal_async` 再重试，避免两个 Nav2 goal 抢同一个底盘；
+- 导航超时后核实旧目标终态，无法确认时停止自动重试并记录 `UNCONFIRMED`；
 - 断点续跑按“整步重做”，不假装能恢复步骤内部的进度。
 
 ![三步任务演示](docs/demo.gif)
@@ -379,7 +379,7 @@ sqlite3 -header -column ~/ros2_ws/missions.db \
 
 为什么这样分层：
 
-1. **可离线测试**：调度规则（REJECTED 不重试、ABORTED 重试、TIMED_OUT 先取消、CANCELED 不重试）是纯逻辑。把它放在 `node.py` 里，就必须装 ROS2 才能验证；放在 `models.py` 里，Windows 上 `pytest` 就能测。
+1. **可离线测试**：调度规则（REJECTED 不重试、ABORTED 重试、TIMED_OUT 经确认可重试、CANCELED 和 UNCONFIRMED 不重试）是纯逻辑。把它放在 `node.py` 里，就必须装 ROS2 才能验证；放在 `models.py` 里，Windows 上 `pytest` 就能测。
 2. **逻辑与通信解耦**：Nav2 的 `GoalStatus` 是通信层的状态码，不是业务语义。`node.py` 负责翻译，`models.py` 负责决策。以后换 BehaviorTree.CPP、换 Action 接口、甚至换机器人中间件，核心状态机不用重写。
 3. **可讲清楚**：可以先画 `models.py` 的状态机，再说明 `node.py` 如何把 ROS2 事件映射进来。这样重点在“设计”，而不是“我调通了哪个 launch 文件”。
 
@@ -613,7 +613,9 @@ mission 1 结束: DONE
 - **续跑是“整步重做”**：不恢复步骤内部进度。例如“等待 20 秒”在第 10 秒被杀，重启会重新等 20 秒；导航到一半被杀，会重新发同一个目标（Nav2 自己重新规划）。
 - **续跑时世界状态可能已变**：地图、障碍物、机器人位置都可能和崩溃前不同；当前实现不校验这些，直接重发步骤目标。这是“至少执行一次”语义，不是“恰好一次”。
 - **计划摘要与恢复**　SQLite 记录计划摘要和步骤状态事件，计划不符、进度异常或旧导航尚未确认停止时阻断续跑。详情见 [RECOVERY.md](RECOVERY.md)。
-- **超时取消是异步的**：`cancel_goal_async()` 返回成功只代表 Nav2 接受了取消请求，不代表底盘已经停稳；本实现只保证“取消请求先发出，再判定 TIMED_OUT”。极端情况下旧 goal 的残余运动可能还存在。
+- **超时与迟到结果**。超时后调用 `cancel_goal_async()`，最多等待 1 秒接收取消回执，再等待最多 1 秒核实原目标的结果。取消获接受且原目标报告已取消时，按 `TIMED_OUT` 退避重试。迟到的成功按成功处理，已中止的目标按原错误码分类。用户取消或节点关闭时停止重试。
+- **结果未知**。发送、读取结果出现异常或超时后仍无终态时，任务标记为 `FAILED`，步骤错误码为 `UNCONFIRMED`。本次调度不会自动重发。再次启动可能创建新任务，需先人工确认旧目标已结束。Nav2 终态不能证明底盘已物理停稳。
+- **离线复现**。在仓库根目录运行 `python -m pytest test/test_node_offline.py -q -k "timeout or transport or inflight or worker"`。测试用模拟的 ROS 接口和临时 SQLite 数据库核对发出目标数、任务状态与最后一条状态消息。
 - **`kill -9` 不会清理 Nav2 goal**：调度进程死了，Nav2 里正在执行的 goal 可能还在跑；重启后续跑的新 goal 可能与它竞争。
 - **goal 接受阶段超时没有 handle**：如果 `send_goal_async` 的响应超时，我们还没拿到 `goal_handle`，无法 cancel；为避免重复 goal，本实现按 `REJECTED` 不重试并报错，需要人工检查 Nav2/DDS。
 - **没有 Nav2 生命周期管理**：假设 Nav2 已启动且 `bt_navigator` 处于 active；节点不会替你激活或重启 Nav2。

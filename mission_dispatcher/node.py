@@ -19,6 +19,7 @@ import math
 import os
 import threading
 import time
+import traceback
 from typing import Optional
 
 import rclpy
@@ -75,12 +76,11 @@ NON_RETRYABLE_NAV_ERRORS = {
 }
 
 
-def _map_goal_status(status_code: int) -> StepOutcome:
+def _map_goal_status(status_code: Optional[int]) -> StepOutcome:
     """把 Nav2 goal 的终态映射成领域结果。
 
     注意：这里不处理「还没结束」的状态（ACCEPTED/EXECUTING），因为调用方只在
-    result future 完成后才调用它。未知状态按 ABORTED 处理（可重试），
-    比无声无息当成成功安全。
+    result future 完成后才调用它。未知状态无法证明旧目标结束，禁止自动重发。
     """
     if status_code == GoalStatus.STATUS_SUCCEEDED:
         return StepOutcome.SUCCEEDED
@@ -88,7 +88,7 @@ def _map_goal_status(status_code: int) -> StepOutcome:
         return StepOutcome.ABORTED
     if status_code == GoalStatus.STATUS_CANCELED:
         return StepOutcome.CANCELED
-    return StepOutcome.ABORTED
+    return StepOutcome.UNCONFIRMED
 
 
 class MissionDispatcher(Node):
@@ -238,19 +238,23 @@ class MissionDispatcher(Node):
         self._worker.join(timeout_sec)
         return not self._worker.is_alive()
 
+    def _log_exception(self, message: str) -> None:
+        """用 ROS logger 的 error 接口保留当前异常和原始调用栈。"""
+        self.get_logger().error(f"{message}\n{traceback.format_exc()}")
+
     def _mission_worker(self) -> None:
         """worker 线程入口：跑 mission，异常时把 mission 标成 FAILED。"""
         try:
             self._run_mission_loop()
         except Exception:  # noqa: BLE001 - 这里必须兜住，否则线程静默死掉
-            self.get_logger().exception("调度线程异常退出")
+            self._log_exception("调度线程异常退出")
             if self._mission_id is not None:
                 try:
                     self._finish_mission(
                         MissionState.FAILED, "调度线程内部异常，详见日志"
                     )
                 except Exception:  # noqa: BLE001
-                    self.get_logger().exception("异常收尾时写数据库也失败了")
+                    self._log_exception("异常收尾时写数据库也失败了")
         finally:
             # store 由 worker 独占使用并在退出时关闭；main() 只 join，不再访问 store
             self._store.close()
@@ -440,6 +444,9 @@ class MissionDispatcher(Node):
                     attempts,
                     StepOutcome.CANCELED.value,
                 )
+                self._publish_status(
+                    MissionState.RUNNING, step.index, attempts, StepOutcome.CANCELED.value
+                )
                 return StepOutcome.CANCELED, attempts, StepOutcome.CANCELED.value
 
     def _execute_step_once(self, step: Step) -> StepOutcome:
@@ -499,9 +506,9 @@ class MissionDispatcher(Node):
 
         try:
             send_goal_future = self._action_client.send_goal_async(goal)
-        except Exception:  # noqa: BLE001 - 发送失败时请求大概率没发出去，可安全重试
-            self.get_logger().exception("调用 send_goal_async 失败")
-            return StepOutcome.ABORTED
+        except Exception:  # noqa: BLE001
+            self._log_exception("调用 send_goal_async 失败")
+            return StepOutcome.UNCONFIRMED
 
         if not self._wait_for_future(send_goal_future, deadline):
             if self._cancel_requested.is_set() or self._shutdown_or_context_down():
@@ -517,9 +524,9 @@ class MissionDispatcher(Node):
 
         try:
             goal_handle = send_goal_future.result()
-        except Exception:  # noqa: BLE001 - action 层异常统一降级为可重试失败
-            self.get_logger().exception("send_goal_async 的结果异常")
-            return StepOutcome.ABORTED
+        except Exception:  # noqa: BLE001
+            self._log_exception("send_goal_async 的结果异常")
+            return StepOutcome.UNCONFIRMED
 
         if goal_handle is None:
             self.get_logger().error("send_goal_async 返回了 None（不应发生）")
@@ -533,32 +540,43 @@ class MissionDispatcher(Node):
 
         try:
             result_future = goal_handle.get_result_async()
-        except Exception:  # noqa: BLE001 - action 层异常统一降级为可重试失败
-            self.get_logger().exception("调用 get_result_async 失败")
-            return StepOutcome.ABORTED
+        except Exception:  # noqa: BLE001
+            self._log_exception("调用 get_result_async 失败")
+            self._cancel_goal(goal_handle, "无法获取结果")
+            return StepOutcome.UNCONFIRMED
 
+        timeout_cancel_accepted: Optional[bool] = None
         while not result_future.done():
             if self._cancel_requested.is_set() or self._shutdown_or_context_down():
                 self._cancel_goal(goal_handle, "用户取消或节点关闭")
                 return StepOutcome.CANCELED
             if time.monotonic() >= deadline:
-                # 关键顺序：先 cancel，再判 TIMED_OUT。超时只代表「没等到结果」，
-                # goal 可能还在控制机器人；不 cancel 就重发会让两个 goal 抢底盘。
-                self._cancel_goal(goal_handle, "导航超时")
-                return StepOutcome.TIMED_OUT
+                timeout_cancel_accepted = self._cancel_goal(goal_handle, "导航超时")
+                # 取消回执只表示请求被接受。必须再核实同一个 goal 的最终结果。
+                if not self._wait_for_future(
+                    result_future, time.monotonic() + _CANCEL_RESPONSE_WAIT_SEC
+                ):
+                    if self._cancel_requested.is_set() or self._shutdown_or_context_down():
+                        return StepOutcome.CANCELED
+                    self.get_logger().error("旧导航目标终态未知，停止重试，请检查 Nav2")
+                    return StepOutcome.UNCONFIRMED
+                break
             time.sleep(_POLL_INTERVAL_SEC)
 
         try:
             result = result_future.result()
         except Exception:  # noqa: BLE001
-            self.get_logger().exception("get_result_async 的结果异常")
-            return StepOutcome.ABORTED
+            self._log_exception("get_result_async 的结果异常")
+            result = None
 
-        if result is None:
-            self.get_logger().error("get_result_async 返回了 None（不应发生）")
-            return StepOutcome.ABORTED
-
-        outcome = _map_goal_status(result.status)
+        outcome = _map_goal_status(getattr(result, "status", None))
+        if outcome is StepOutcome.UNCONFIRMED:
+            if timeout_cancel_accepted is None:
+                self._cancel_goal(goal_handle, "无法确认目标终态")
+            return outcome
+        if timeout_cancel_accepted and outcome is StepOutcome.CANCELED:
+            if not self._cancel_requested.is_set() and not self._shutdown_or_context_down():
+                return StepOutcome.TIMED_OUT
 
         # Nav2 的 result 里还带了 error_code（取值来自 ComputePathToPose 的枚举）。
         # 只看 GoalStatus 会漏信息：「目标点在地图外」和「执行中卡住」都返回 ABORTED，
@@ -660,21 +678,16 @@ class MissionDispatcher(Node):
             time.sleep(_POLL_INTERVAL_SEC)
         return True
 
-    def _cancel_goal(self, goal_handle, reason: str) -> None:
-        """发出 cancel_goal_async 并短暂等待回执，不阻塞太久。
-
-        cancel 是异步的：即使 Nav2 回了 ERROR_NONE，也只代表它接受了取消请求，
-        不代表底盘已经停下。真正「停稳」要靠下一次 goal 被接受前 Nav2 自己完成
-        preempt；本实现只保证「取消请求先于重试发出」。
-        """
+    def _cancel_goal(self, goal_handle, reason: str) -> bool:
+        """只报告取消请求是否获接受。目标终态由原 result future 确认。"""
         self.get_logger().warning(f"取消导航 goal（{reason}）")
         try:
             cancel_future = goal_handle.cancel_goal_async()
         except Exception:  # noqa: BLE001
-            self.get_logger().exception(
+            self._log_exception(
                 "调用 cancel_goal_async 失败，goal 可能仍在执行"
             )
-            return
+            return False
 
         # 注意：这里不能用 _wait_for_future，因为取消标志此刻必然已置位，
         # 那个函数会立刻返回 False。等回执时只关心「future 是否完成」和超时。
@@ -686,23 +699,25 @@ class MissionDispatcher(Node):
         if not cancel_future.done():
             self.get_logger().warning(
                 "取消请求已发出，但未在 "
-                f"{_CANCEL_RESPONSE_WAIT_SEC:.1f}s 内收到 Nav2 回执；继续按原策略处理"
+                f"{_CANCEL_RESPONSE_WAIT_SEC:.1f}s 内收到 Nav2 回执"
             )
-            return
+            return False
 
         try:
             cancel_response = cancel_future.result()
         except Exception:  # noqa: BLE001
-            self.get_logger().exception("cancel_goal_async 的结果异常")
-            return
+            self._log_exception("cancel_goal_async 的结果异常")
+            return False
 
         return_code = getattr(cancel_response, "return_code", None)
         if return_code == 0:
             self.get_logger().info("Nav2 已接受取消请求（return_code=0/ERROR_NONE）")
+            return True
         else:
             self.get_logger().warning(
                 f"Nav2 取消返回码 {return_code}（0 表示 ERROR_NONE）"
             )
+            return False
 
     def _sleep_with_cancel(self, seconds: float) -> bool:
         """退避等待；返回 True 表示期间收到取消/关闭请求。"""
@@ -726,6 +741,7 @@ class MissionDispatcher(Node):
         """发布 /mission/status。
 
         state 是 mission 整体状态；step_index/attempts/error_code 描述当前步骤。
+        仅更新任务状态时保留最后一次步骤信息，避免终态清空重试次数和错误码。
         elapsed 从本次进程开始执行 mission 算起（续跑后从 0 重新计），
         它只用于观察，不参与决策。
         """
@@ -736,8 +752,8 @@ class MissionDispatcher(Node):
 
         if step_index is not None:
             self._last_step_index = int(step_index)
-        self._last_attempts = int(attempts)
-        self._last_error_code = error_code
+            self._last_attempts = int(attempts)
+            self._last_error_code = error_code
 
         elapsed = 0.0
         if self._mission_started_monotonic is not None:

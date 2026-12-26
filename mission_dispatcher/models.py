@@ -77,7 +77,9 @@ class StepOutcome(str, Enum):
     REJECTED = "REJECTED"
     #: goal 被接受后执行失败：规划失败、控制器卡住、动态障碍导致 BT 返回 FAILURE。
     ABORTED = "ABORTED"
-    #: 等结果超过 deadline。注意：此时 goal 可能仍在执行，必须先 cancel。
+    #: 无法确认旧目标是否结束，禁止自动重发。
+    UNCONFIRMED = "UNCONFIRMED"
+    #: 超时，且已确认旧目标取消。
     TIMED_OUT = "TIMED_OUT"
     #: 用户通过 /mission/cancel 主动取消，或者 Nav2 侧报告 goal 被取消。
     CANCELED = "CANCELED"
@@ -101,7 +103,7 @@ class RetryPolicy:
     max_attempts 包含第一次执行，所以 max_attempts=3 表示最多跑 3 次
     （1 次原始 + 2 次重试），而不是 1 + 3 次。
 
-    四种失败为什么这么分类（这是面试里最值得讲的部分）：
+    失败分类和重试条件：
 
     - REJECTED：goal 没有被接受，说明前置条件不满足（目标点非法、Nav2 没就绪、
       行为树拒绝）。同样的请求再发一次，只会得到同样的拒绝，重试没有意义；
@@ -109,10 +111,8 @@ class RetryPolicy:
     - ABORTED：goal 被接受后执行失败。常见原因是瞬态的：动态障碍、定位抖动、
       代价地图瞬时膨胀、控制器短暂卡住。退避后重发同样的目标有实际成功概率，
       所以可重试。
-    - TIMED_OUT：deadline 到了还没拿到 result，但「没等到结果」不等于
-      「goal 已经停止」。如果直接重发，旧 goal 可能还在控制机器人，两个 goal
-      会争抢同一个底盘。因此必须先 cancel_goal_async()，确认取消动作已发出，
-      再按 ABORTED 同样的退避策略重试。顺序错了比不重试更危险。
+    - TIMED_OUT：超时后取消请求获接受且原 goal 报告已取消，可以退避重试。
+    - UNCONFIRMED：传输异常或旧 goal 终态未知，保留错误并停止自动重试。
     - CANCELED：取消是用户意图（或外部抢占），不是故障。自动重试等于违抗
       用户命令，所以绝不重试。
 
