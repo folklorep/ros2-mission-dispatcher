@@ -7,10 +7,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install pytest -r requirements-vision.txt
@@ -26,7 +26,7 @@ jobs:
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
       ROS_DOMAIN_ID: "78"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install ROS action interfaces
@@ -38,3 +38,36 @@ jobs:
         run: |
           source /opt/ros/jazzy/setup.bash
           PYTHONPATH="$PWD:$PYTHONPATH" timeout 120s python3 -u test/ros_jazzy_lab.py
+  gazebo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: ros:jazzy-ros-base
+    env:
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      ROS_DOMAIN_ID: "79"
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install the Jazzy sandbox
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ros-jazzy-navigation2 ros-jazzy-nav2-bringup \
+            ros-jazzy-nav2-minimal-tb3-sim ros-jazzy-ros-gz ros-jazzy-robot-state-publisher \
+            ros-jazzy-xacro python3-yaml xvfb xauth
+      - name: Cancel the return navigation in Gazebo
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          export GZ_PARTITION="test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          xvfb-run -a ros2 launch nav2_bringup tb3_simulation_launch.py \
+            headless:=True use_rviz:=False use_sim_time:=True > /tmp/bringup.log 2>&1 &
+          sim=$!
+          trap 'kill "$sim" 2>/dev/null || true' EXIT
+          if ! PYTHONPATH="$PWD:$PYTHONPATH" timeout 290s python3 -u test/gazebo_cancel_lab.py; then
+            tail -n 60 /tmp/bringup.log
+            grep -E 'ERROR|FATAL|not found|Exception' /tmp/bringup.log | tail -n 3 | cut -c1-160 | sed 's/^/::warning::/'
+            exit 1
+          fi
